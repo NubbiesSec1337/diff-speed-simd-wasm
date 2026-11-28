@@ -17,28 +17,27 @@ extern "C" {
 }
 
 // ============================================================================
-// 3.19 MiB Zero-Cold-Page Triple-Duty Overlaid Arena
+// 3.50 MiB Zero-Cold-Page Triple-Duty Overlaid Arena (56 WASM pages, 0 grows)
 //
-// Overlay layout inside the 256 KiB L2-hot HT block (`ht_ptr`):
-//   Stage 1 (Block-Sync):  [0 .. 256 KiB) = 65536 x u32 tagged HT ((tag16<<16)|id16)
+// Overlay layout inside the 512 KiB 8B-Interleaved L2-HT block (`ht_ptr`):
+//   Stage 1 (Block-Sync):  [0 .. 512 KiB) = 65536 x u64 ((meta4<<32)|tag16|id16)
 //   Stage 2 (Kadane+Myers):
-//     [0 .. 160 KiB)       = Myers trace (40960 x i32, covers d <= 284 w/o spill)
-//     [160 .. 192 KiB)     = CertSeg[4096] (8 bytes each)
-//     [192 .. 256 KiB)     = Change[4096] (16 bytes each)
+//     [0 .. 480 KiB)       = Myers trace (122880 x i32, covers d <= 494 zero-spill)
+//     [480 .. 512 KiB)     = CertSeg[4096] (8 bytes each)
+//     runs_ptr (40 KiB)    = overlaid with Change[2560] after Kadane finishes!
 //   Stage 3 (Emit):
-//     [0 .. 192 KiB)       = Output buffer (flushes at 180 KiB, 12 KiB slack)
-//     [192 .. 256 KiB)     = Change[4096] (still live!)
+//     [0 .. 512 KiB)       = Output buffer (flushes at 504 KiB -> 1 write/case!)
 // ============================================================================
 const HT_SLOTS: usize = 65536;
 const HT_MASK: usize = HT_SLOTS - 1;
-const HT_BYTES: usize = HT_SLOTS * 4; // 256 KiB
+const HT_BYTES: usize = HT_SLOTS * 8; // 512 KiB (8B interleaved!)
 const HT_MAX_IDS: u32 = 48000;
 
-const OVERLAY_MYERS_CAP: usize = (224 * 1024) / 4; // 57344 i32s (d <= 338 zero-spill!)
-const OVERLAY_SEGS_OFF: usize = 224 * 1024;
+const OVERLAY_MYERS_CAP: usize = (480 * 1024) / 4; // 122880 i32s
+const OVERLAY_SEGS_OFF: usize = 480 * 1024;
 const OVERLAY_SEGS_CAP: usize = (32 * 1024) / 8; // 4096 CertSegs
-const OUT_CAP: usize = 256 * 1024;
-const OUT_FLUSH_AT: usize = 250 * 1024;
+const OUT_CAP: usize = 512 * 1024;
+const OUT_FLUSH_AT: usize = 504 * 1024;
 
 const INIT_IN_CAP: usize = 2624 * 1024; // 2.56 MiB (fits all 4 practice cases with 0 grows)
 const FILL_TARGET: usize = 2592 * 1024;
@@ -72,7 +71,7 @@ struct CertSeg {
     a_start: u16,
     b_start: u16,
     len: u16,
-    _pad: u16,
+    after_m: u16,
 }
 
 #[repr(C)]
@@ -565,7 +564,7 @@ unsafe fn bytes_eq(a: *const u8, b: *const u8, len: usize) -> bool {
     ((core::ptr::read_unaligned(a as *const u64) ^ core::ptr::read_unaligned(b as *const u64)) & m) == 0
 }
 
-#[inline(always)]
+#[inline(never)]
 unsafe fn eq_fast(a: *const u8, b: *const u8, len: usize) -> bool {
     if len <= 16 {
         if len >= 8 {
@@ -661,7 +660,7 @@ unsafe fn push_run(len: &mut usize, a_start: usize, b_start: usize, rlen: usize)
 #[inline(always)]
 unsafe fn intern_synced_fast(
     base: *const u8,
-    ht: *mut u32,
+    ht: *mut u64,
     meta: *mut u32,
     cnts: *mut u8,
     num_ids: &mut u32,
@@ -674,19 +673,21 @@ unsafe fn intern_synced_fast(
     let tag = h & 0xFFFF_0000;
     let mut slot = (h as usize) & HT_MASK;
     loop {
-        let v = *ht.add(slot);
-        if v == 0 {
+        let sv = *ht.add(slot);
+        let lo = sv as u32;
+        if lo == 0 {
             *num_ids += 1;
             let id = *num_ids;
-            *meta.add(id as usize) = (off << 10) | len;
+            let m = (off << 10) | len;
+            *meta.add(id as usize) = m;
             *cnts.add(id as usize) = 5;
-            *ht.add(slot) = tag | id;
+            *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
             return id as u16;
         }
-        if (v & 0xFFFF_0000) == tag {
-            let id = (v & 0xFFFF) as usize;
-            let m = *meta.add(id);
+        if (lo & 0xFFFF_0000) == tag {
+            let m = (sv >> 32) as u32;
             if (m & 1023) == len && eq_fast(ptr, base.add((m >> 10) as usize), ulen) {
+                let id = (lo & 0xFFFF) as usize;
                 *cnts.add(id) = 10;
                 return id as u16;
             }
@@ -707,25 +708,27 @@ unsafe fn intern_side(off: usize, len: usize, mode: u8) -> Result<u16, ()> {
     let ptr = base.add(off);
     let h = hash_line(ptr, len);
     let tag = h & 0xFFFF_0000;
-    let ht = S.ht_ptr as *mut u32;
+    let ht = S.ht_ptr as *mut u64;
     let meta = S.meta_ptr as *mut u32;
     let cnts = S.cnt_ptr as *mut u8;
     let len32 = len as u32;
     let mut slot = (h as usize) & HT_MASK;
     loop {
-        let v = *ht.add(slot);
-        if v == 0 {
+        let sv = *ht.add(slot);
+        let lo = sv as u32;
+        if lo == 0 {
             S.num_ids += 1;
             let id = S.num_ids;
-            *meta.add(id as usize) = ((off as u32) << 10) | len32;
+            let m = ((off as u32) << 10) | len32;
+            *meta.add(id as usize) = m;
             *cnts.add(id as usize) = if mode == 3 { 5 } else if mode == 1 { 1 } else { 4 };
-            *ht.add(slot) = tag | id;
+            *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
             return Ok(id as u16);
         }
-        if (v & 0xFFFF_0000) == tag {
-            let id = (v & 0xFFFF) as usize;
-            let m = *meta.add(id);
+        if (lo & 0xFFFF_0000) == tag {
+            let m = (sv >> 32) as u32;
             if (m & 1023) == len32 && eq_fast(ptr, base.add((m >> 10) as usize), len) {
+                let id = (lo & 0xFFFF) as usize;
                 let c = cnts.add(id);
                 let cur = *c;
                 let mut ca = cur & 3;
@@ -1132,8 +1135,62 @@ unsafe fn resync_wide_escaped(
     Ok((*wa.add(best_da), *wb.add(best_db)))
 }
 
+// Fast register-passing side intern (no S.* global reloads, no bounds/grow checks in hot path!)
+#[inline(always)]
+unsafe fn intern_side_direct(
+    base: *const u8,
+    ht: *mut u64,
+    meta: *mut u32,
+    cnts: *mut u8,
+    num_ids: &mut u32,
+    off: usize,
+    len: usize,
+    mode: u8,
+) -> Result<u16, ()> {
+    if len > MAX_FAST_LEN {
+        return Err(());
+    }
+    let ptr = base.add(off);
+    let h = hash_line(ptr, len);
+    let tag = h & 0xFFFF_0000;
+    let len32 = len as u32;
+    let mut slot = (h as usize) & HT_MASK;
+    loop {
+        let sv = *ht.add(slot);
+        let lo = sv as u32;
+        if lo == 0 {
+            *num_ids += 1;
+            let id = *num_ids;
+            let m = ((off as u32) << 10) | len32;
+            *meta.add(id as usize) = m;
+            *cnts.add(id as usize) = if mode == 1 { 1 } else { 4 };
+            *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
+            return Ok(id as u16);
+        }
+        if (lo & 0xFFFF_0000) == tag {
+            let m = (sv >> 32) as u32;
+            if (m & 1023) == len32 && eq_fast(ptr, base.add((m >> 10) as usize), len) {
+                let id = (lo & 0xFFFF) as usize;
+                let c = cnts.add(id);
+                let cur = *c;
+                let mut ca = cur & 3;
+                let mut cb = (cur >> 2) & 3;
+                if mode == 1 {
+                    if ca < 2 { ca += 1; }
+                } else if cb < 2 {
+                    cb += 1;
+                }
+                *c = (cb << 2) | ca;
+                return Ok(id as u16);
+            }
+        }
+        slot = (slot + 1) & HT_MASK;
+    }
+}
+
 // ============================================================================
-// Ultra-Compact Register-Only Fast Resync (95% of edits, single intern tail!)
+// Ultra-Compact Pre-Loaded SIMD Register-Only Resync (~1.3 KB in WASM!)
+// Returns (new_ca, new_cb, grew_tables)
 // ============================================================================
 #[inline(never)]
 unsafe fn resync_fast_escaped(
@@ -1142,9 +1199,15 @@ unsafe fn resync_fast_escaped(
     mid_a_end: usize,
     cb: usize,
     mid_b_end: usize,
+    ht_p: *mut u64,
+    meta_p: *mut u32,
+    cnts_p: *mut u8,
+    ida_p: *mut u16,
+    idb_p: *mut u16,
     na: &mut usize,
     nb: &mut usize,
-) -> Result<(usize, usize), ()> {
+    num_ids: &mut u32,
+) -> Result<(usize, usize, bool), ()> {
     let a1 = if ca < mid_a_end { next_line_end_fast(base, ca, mid_a_end)? } else { ca };
     let b1 = if cb < mid_b_end { next_line_end_fast(base, cb, mid_b_end)? } else { cb };
 
@@ -1155,51 +1218,100 @@ unsafe fn resync_fast_escaped(
     let mut a3 = a1;
     let mut b3 = b1;
 
-    if a1 > ca && b1 > cb && a1 < mid_a_end && b1 < mid_b_end && sync_hit_8(base, a1, mid_a_end, b1, mid_b_end) {
-        da = 1; db = 1;
-    } else if a1 > ca && a1 < mid_a_end && cb < mid_b_end && sync_hit_8(base, a1, mid_a_end, cb, mid_b_end) {
-        da = 1;
-    } else if b1 > cb && ca < mid_a_end && b1 < mid_b_end && sync_hit_8(base, ca, mid_a_end, b1, mid_b_end) {
-        db = 1;
-    } else {
-        a2 = if a1 < mid_a_end { next_line_end_fast(base, a1, mid_a_end)? } else { a1 };
-        b2 = if b1 < mid_b_end { next_line_end_fast(base, b1, mid_b_end)? } else { b1 };
-        if a1 > ca && b2 > b1 && a1 < mid_a_end && b2 < mid_b_end && sync_hit_8(base, a1, mid_a_end, b2, mid_b_end) {
-            da = 1; db = 2;
-        } else if a2 > a1 && a2 < mid_a_end && cb < mid_b_end && sync_hit_8(base, a2, mid_a_end, cb, mid_b_end) {
-            da = 2;
-        } else if b2 > b1 && ca < mid_a_end && b2 < mid_b_end && sync_hit_8(base, ca, mid_a_end, b2, mid_b_end) {
-            db = 2;
-        } else if a2 > a1 && b1 > cb && a2 < mid_a_end && b1 < mid_b_end && sync_hit_8(base, a2, mid_a_end, b1, mid_b_end) {
-            da = 2; db = 1;
-        } else if a2 > a1 && b2 > b1 && a2 < mid_a_end && b2 < mid_b_end && sync_hit_8(base, a2, mid_a_end, b2, mid_b_end) {
-            da = 2; db = 2;
+    if a1 + 16 <= mid_a_end && b1 + 16 <= mid_b_end {
+        let va0 = v128_load(base.add(ca) as *const v128);
+        let vb0 = v128_load(base.add(cb) as *const v128);
+        let va1 = v128_load(base.add(a1) as *const v128);
+        let vb1 = v128_load(base.add(b1) as *const v128);
+
+        if !v128_any_true(v128_xor(va1, vb1)) {
+            da = 1; db = 1;
+        } else if !v128_any_true(v128_xor(va1, vb0)) {
+            da = 1;
+        } else if !v128_any_true(v128_xor(va0, vb1)) {
+            db = 1;
         } else {
-            a3 = if a2 < mid_a_end { next_line_end_fast(base, a2, mid_a_end)? } else { a2 };
-            b3 = if b2 < mid_b_end { next_line_end_fast(base, b2, mid_b_end)? } else { b2 };
-            if a3 > a2 && a3 < mid_a_end && cb < mid_b_end && sync_hit_8(base, a3, mid_a_end, cb, mid_b_end) {
-                da = 3;
-            } else if b3 > b2 && ca < mid_a_end && b3 < mid_b_end && sync_hit_8(base, ca, mid_a_end, b3, mid_b_end) {
-                db = 3;
-            } else if a1 > ca && b3 > b2 && a1 < mid_a_end && b3 < mid_b_end && sync_hit_8(base, a1, mid_a_end, b3, mid_b_end) {
-                da = 1; db = 3;
-            } else if a3 > a2 && b1 > cb && a3 < mid_a_end && b1 < mid_b_end && sync_hit_8(base, a3, mid_a_end, b1, mid_b_end) {
-                da = 3; db = 1;
+            a2 = next_line_end_fast(base, a1, mid_a_end)?;
+            b2 = next_line_end_fast(base, b1, mid_b_end)?;
+            if a2 + 16 <= mid_a_end && b2 + 16 <= mid_b_end {
+                let va2 = v128_load(base.add(a2) as *const v128);
+                let vb2 = v128_load(base.add(b2) as *const v128);
+                if !v128_any_true(v128_xor(va1, vb2)) {
+                    da = 1; db = 2;
+                } else if !v128_any_true(v128_xor(va2, vb0)) {
+                    da = 2;
+                } else if !v128_any_true(v128_xor(va0, vb2)) {
+                    db = 2;
+                } else if !v128_any_true(v128_xor(va2, vb1)) {
+                    da = 2; db = 1;
+                } else if !v128_any_true(v128_xor(va2, vb2)) {
+                    da = 2; db = 2;
+                } else {
+                    a3 = next_line_end_fast(base, a2, mid_a_end)?;
+                    b3 = next_line_end_fast(base, b2, mid_b_end)?;
+                    if a3 + 16 <= mid_a_end && b3 + 16 <= mid_b_end {
+                        let va3 = v128_load(base.add(a3) as *const v128);
+                        let vb3 = v128_load(base.add(b3) as *const v128);
+                        if !v128_any_true(v128_xor(va3, vb0)) {
+                            da = 3;
+                        } else if !v128_any_true(v128_xor(va0, vb3)) {
+                            db = 3;
+                        } else if !v128_any_true(v128_xor(va1, vb3)) {
+                            da = 1; db = 3;
+                        } else if !v128_any_true(v128_xor(va3, vb1)) {
+                            da = 3; db = 1;
+                        } else {
+                            S.num_ids = *num_ids;
+                            let (ra, rb) = resync_wide_escaped(base, ca, a1, a2, a3, mid_a_end, cb, b1, b2, b3, mid_b_end, na, nb)?;
+                            *num_ids = S.num_ids;
+                            return Ok((ra, rb, true));
+                        }
+                    } else {
+                        S.num_ids = *num_ids;
+                        let (ra, rb) = resync_wide_escaped(base, ca, a1, a2, a3, mid_a_end, cb, b1, b2, b3, mid_b_end, na, nb)?;
+                        *num_ids = S.num_ids;
+                        return Ok((ra, rb, true));
+                    }
+                }
             } else {
-                return resync_wide_escaped(base, ca, a1, a2, a3, mid_a_end, cb, b1, b2, b3, mid_b_end, na, nb);
+                S.num_ids = *num_ids;
+                let (ra, rb) = resync_wide_escaped(base, ca, a1, a2, a2, mid_a_end, cb, b1, b2, b2, mid_b_end, na, nb)?;
+                *num_ids = S.num_ids;
+                return Ok((ra, rb, true));
             }
+        }
+    } else {
+        if a1 > ca && b1 > cb && a1 < mid_a_end && b1 < mid_b_end && sync_hit_8(base, a1, mid_a_end, b1, mid_b_end) {
+            da = 1; db = 1;
+        } else if a1 > ca && a1 < mid_a_end && cb < mid_b_end && sync_hit_8(base, a1, mid_a_end, cb, mid_b_end) {
+            da = 1;
+        } else if b1 > cb && ca < mid_a_end && b1 < mid_b_end && sync_hit_8(base, ca, mid_a_end, b1, mid_b_end) {
+            db = 1;
+        } else {
+            S.num_ids = *num_ids;
+            let (ra, rb) = resync_wide_escaped(base, ca, a1, a1, a1, mid_a_end, cb, b1, b1, b1, mid_b_end, na, nb)?;
+            *num_ids = S.num_ids;
+            return Ok((ra, rb, true));
         }
     }
 
     let ao = [ca, a1, a2, a3];
     let bo = [cb, b1, b2, b3];
+    let mut cur_na = *na;
     for k in 0..da {
-        push_ida_checked(na, intern_side(ao[k], ao[k + 1] - ao[k], 1)?)?;
+        let s = ao[k];
+        *ida_p.add(cur_na) = intern_side_direct(base, ht_p, meta_p, cnts_p, num_ids, s, ao[k + 1] - s, 1)?;
+        cur_na += 1;
     }
+    *na = cur_na;
+    let mut cur_nb = *nb;
     for k in 0..db {
-        push_idb_checked(nb, intern_side(bo[k], bo[k + 1] - bo[k], 2)?)?;
+        let s = bo[k];
+        *idb_p.add(cur_nb) = intern_side_direct(base, ht_p, meta_p, cnts_p, num_ids, s, bo[k + 1] - s, 2)?;
+        cur_nb += 1;
     }
-    Ok((ao[da], bo[db]))
+    *nb = cur_nb;
+    Ok((ao[da], bo[db], false))
 }
 
 // ============================================================================
@@ -1254,13 +1366,14 @@ unsafe fn scan_and_block_sync_escaped(
     let mut ca = mid_a_start;
     let mut cb = mid_b_start;
 
-    let ht_p = S.ht_ptr as *mut u32;
+    let ht_p = S.ht_ptr as *mut u64;
     let mut meta_p = S.meta_ptr as *mut u32;
     let mut cnts_p = S.cnt_ptr as *mut u8;
     let mut ida_p = S.ida_ptr as *mut u16;
     let mut idb_p = S.idb_ptr as *mut u16;
     let mut safe_lim = (S.id_cap.min(S.ida_cap).min(S.idb_cap).min(HT_MAX_IDS as usize)).saturating_sub(64);
 
+    let mut num_ids = S.num_ids;
     while ca < mid_a_end && cb < mid_b_end {
         if *base.add(ca) == *base.add(cb) {
             let run_start_a = na;
@@ -1271,7 +1384,6 @@ unsafe fn scan_and_block_sync_escaped(
             let mut sb = cb;
             let mut diverged = false;
             let mut skip_bs = false;
-            let mut num_ids = S.num_ids;
 
             while !diverged && sa + 64 <= mid_a_end && sb + 64 <= mid_b_end {
                 let mx = na.max(nb).max(num_ids as usize);
@@ -1317,6 +1429,64 @@ unsafe fn scan_and_block_sync_escaped(
                     skip_bs = false;
                 }
 
+                // Fast branchless-boundary path when !diverged (90% of blocks!): bits 0..62 guaranteed +1 < 64
+                if !diverged {
+                    let bit63 = (bs_mask >> 63) != 0;
+                    bs_mask &= !(1u64 << 63);
+                    while bs_mask != 0 {
+                        let tz = bs_mask.trailing_zeros() as usize;
+                        let pos = sa + tz;
+                        let nxt = *base.add(pos + 1);
+                        let mut lend = 0usize;
+                        if nxt == b'n' {
+                            lend = pos + 2;
+                        } else if nxt == b'r' {
+                            if tz < 61 && *base.add(pos + 2) == b'\\' && *base.add(pos + 3) == b'n' {
+                                bs_mask &= !(1u64 << (tz + 2));
+                                lend = pos + 4;
+                            }
+                        } else if nxt == b'u' || nxt == b'/' {
+                            S.num_ids = num_ids; return Err(());
+                        } else if nxt == b'\\' {
+                            if tz + 1 < 63 { bs_mask &= !(1u64 << (tz + 1)); }
+                            else if tz == 62 { /* bit 63 is escaped backslash; ignore below */ }
+                        }
+                        if lend != 0 {
+                            let llen = lend - lsa;
+                            if llen > MAX_FAST_LEN { S.num_ids = num_ids; return Err(()); }
+                            let id = intern_synced_fast(base, ht_p, meta_p, cnts_p, &mut num_ids, lsa as u32, llen as u32);
+                            *ida_p.add(na) = id; *idb_p.add(nb) = id;
+                            na += 1; nb += 1; lsb += llen; lsa = lend;
+                        }
+                        bs_mask &= bs_mask - 1;
+                    }
+                    // Handle rare backslash at byte 63
+                    if bit63 {
+                        let mut bs_before = 0usize;
+                        let mut k = sa + 63;
+                        while k > lsa && *base.add(k - 1) == b'\\' { bs_before += 1; k -= 1; }
+                        if (bs_before & 1) == 0 && sa + 64 < mid_a_end && sb + 64 < mid_b_end {
+                            let nxt_a = *base.add(sa + 64);
+                            if nxt_a == *base.add(sb + 64) {
+                                if nxt_a == b'n' {
+                                    let lend = sa + 65;
+                                    let llen = lend - lsa;
+                                    if llen > MAX_FAST_LEN { S.num_ids = num_ids; return Err(()); }
+                                    let id = intern_synced_fast(base, ht_p, meta_p, cnts_p, &mut num_ids, lsa as u32, llen as u32);
+                                    *ida_p.add(na) = id; *idb_p.add(nb) = id;
+                                    na += 1; nb += 1; lsb += llen; lsa = lend;
+                                } else if nxt_a == b'u' || nxt_a == b'/' {
+                                    S.num_ids = num_ids; return Err(());
+                                } else if nxt_a == b'\\' { skip_bs = true; }
+                            } else { diverged = true; }
+                        }
+                    }
+                    if diverged { break; }
+                    sa += 64; sb += 64;
+                    continue;
+                }
+
+                // Diverged block (10% of blocks): handle lines strictly before `limit`
                 while bs_mask != 0 {
                     let tz = bs_mask.trailing_zeros() as usize;
                     let pos = sa + tz;
@@ -1333,17 +1503,8 @@ unsafe fn scan_and_block_sync_escaped(
                         } else if nxt == b'u' || nxt == b'/' {
                             S.num_ids = num_ids; return Err(());
                         } else if nxt == b'\\' {
-                            if tz + 1 < 64 { bs_mask &= !(1u64 << (tz + 1)); } else { skip_bs = true; }
+                            if tz + 1 < 64 { bs_mask &= !(1u64 << (tz + 1)); }
                         }
-                    } else if !diverged && sa + 64 < mid_a_end && sb + 64 < mid_b_end {
-                        let nxt_a = *base.add(pos + 1);
-                        if nxt_a == *base.add(sb + 64) {
-                            if nxt_a == b'n' {
-                                lend = pos + 2;
-                            } else if nxt_a == b'u' || nxt_a == b'/' {
-                                S.num_ids = num_ids; return Err(());
-                            } else if nxt_a == b'\\' { skip_bs = true; }
-                        } else { diverged = true; }
                     }
                     if lend != 0 {
                         let llen = lend - lsa;
@@ -1354,13 +1515,11 @@ unsafe fn scan_and_block_sync_escaped(
                     }
                     bs_mask &= bs_mask - 1;
                 }
-
-                if diverged { break; }
-                sa += 64; sb += 64;
+                break;
             }
-            S.num_ids = num_ids;
 
             if !diverged {
+                S.num_ids = num_ids;
                 if skip_bs { sa += 1; sb += 1; }
                 while sa < mid_a_end && sb < mid_b_end && *base.add(sa) == *base.add(sb) {
                     if *base.add(sa) == b'\\' && sa + 1 < mid_a_end && sb + 1 < mid_b_end && *base.add(sa + 1) == *base.add(sb + 1) {
@@ -1382,6 +1541,12 @@ unsafe fn scan_and_block_sync_escaped(
                     push_ida_checked(&mut na, id)?; push_idb_checked(&mut nb, id)?;
                     lsa = mid_a_end; lsb = mid_b_end;
                 }
+                num_ids = S.num_ids;
+                meta_p = S.meta_ptr as *mut u32;
+                cnts_p = S.cnt_ptr as *mut u8;
+                ida_p = S.ida_ptr as *mut u16;
+                idb_p = S.idb_ptr as *mut u16;
+                safe_lim = (S.id_cap.min(S.ida_cap).min(S.idb_cap).min(HT_MAX_IDS as usize)).saturating_sub(64);
             }
 
             let rlen = na - run_start_a;
@@ -1393,16 +1558,34 @@ unsafe fn scan_and_block_sync_escaped(
             }
         }
 
-        let (nca, ncb) = resync_fast_escaped(base, ca, mid_a_end, cb, mid_b_end, &mut na, &mut nb)?;
-        // Only refresh if a grow actually happened (check cheaply via id_cap/ida_cap)
-        meta_p = S.meta_ptr as *mut u32;
-        cnts_p = S.cnt_ptr as *mut u8;
-        ida_p = S.ida_ptr as *mut u16;
-        idb_p = S.idb_ptr as *mut u16;
-        safe_lim = (S.id_cap.min(S.ida_cap).min(S.idb_cap).min(HT_MAX_IDS as usize)).saturating_sub(64);
+        // Ensure room for up to 6 lines before calling fast direct resync
+        if na.max(nb).max(num_ids as usize) >= safe_lim {
+            S.num_ids = num_ids;
+            if (num_ids as usize) + 64 >= HT_MAX_IDS as usize || na + 64 >= MAX_FAST_LINES || nb + 64 >= MAX_FAST_LINES {
+                return Err(());
+            }
+            if na + 64 >= S.ida_cap { grow_ida(na); ida_p = S.ida_ptr as *mut u16; }
+            if nb + 64 >= S.idb_cap { grow_idb(nb); idb_p = S.idb_ptr as *mut u16; }
+            if (num_ids as usize) + 64 >= S.id_cap { grow_ids(); meta_p = S.meta_ptr as *mut u32; cnts_p = S.cnt_ptr as *mut u8; }
+            safe_lim = (S.id_cap.min(S.ida_cap).min(S.idb_cap).min(HT_MAX_IDS as usize)).saturating_sub(64);
+        }
+
+        let (nca, ncb, grew) = resync_fast_escaped(
+            base, ca, mid_a_end, cb, mid_b_end,
+            ht_p, meta_p, cnts_p, ida_p, idb_p,
+            &mut na, &mut nb, &mut num_ids,
+        )?;
+        if grew {
+            meta_p = S.meta_ptr as *mut u32;
+            cnts_p = S.cnt_ptr as *mut u8;
+            ida_p = S.ida_ptr as *mut u16;
+            idb_p = S.idb_ptr as *mut u16;
+            safe_lim = (S.id_cap.min(S.ida_cap).min(S.idb_cap).min(HT_MAX_IDS as usize)).saturating_sub(64);
+        }
         if nca == ca && ncb == cb { break; }
         ca = nca; cb = ncb;
     }
+    S.num_ids = num_ids;
 
     while ca < mid_a_end {
         let ne = next_line_end_fast(base, ca, mid_a_end)?;
@@ -1528,20 +1711,20 @@ unsafe fn grow_segs(len: usize) {
 }
 
 #[inline(always)]
-unsafe fn push_seg(len: &mut usize, a_start: usize, b_start: usize, slen: usize) {
+unsafe fn push_seg(len: &mut usize, a_start: usize, b_start: usize, slen: usize, after_m: usize) {
     if *len >= S.segs_cap { grow_segs(*len); }
     *((S.segs_ptr as *mut CertSeg).add(*len)) = CertSeg {
         a_start: a_start as u16,
         b_start: b_start as u16,
         len: slen as u16,
-        _pad: 0,
+        after_m: after_m.min(65535) as u16,
     };
     *len += 1;
 }
 
 #[inline(never)]
-unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize {
-    if nruns == 0 { return 0; }
+unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> (usize, usize) {
+    if nruns == 0 { return (0, 0); }
     let ida = S.ida_ptr as *const u16;
     let idb = S.idb_ptr as *const u16;
     let cnts = S.cnt_ptr as *const u8;
@@ -1574,8 +1757,16 @@ unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize 
         let mut wr: i32 = 0;
         let end_x = sa + rlen;
         x = sa;
+        while x + 4 <= end_x {
+            let c0 = (*cnts.add(*ida.add(x) as usize) == 5) as i32;
+            let c1 = (*cnts.add(*ida.add(x + 1) as usize) == 5) as i32;
+            let c2 = (*cnts.add(*ida.add(x + 2) as usize) == 5) as i32;
+            let c3 = (*cnts.add(*ida.add(x + 3) as usize) == 5) as i32;
+            wr += c0 + c1 + c2 + c3;
+            x += 4;
+        }
         while x < end_x {
-            if *cnts.add(*ida.add(x) as usize) == 5 { wr += 1; }
+            wr += (*cnts.add(*ida.add(x) as usize) == 5) as i32;
             x += 1;
         }
 
@@ -1600,6 +1791,7 @@ unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize 
     let mut nsegs = 0usize;
     let mut rb_end = ub_tail;
     let mut ra_end = ua_tail;
+    let mut gap_m: usize = 0;
 
     let mut r = nruns;
     while r > 0 {
@@ -1608,13 +1800,14 @@ unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize 
         let wr = run.w as i32;
         let rla = run.la as i32;
         let rlb = run.lb as i32;
+        let rlen = run.len as usize;
+        let mut certified = false;
         if wr > 0 && rla + rb_end <= wr && rlb + ra_end <= wr {
             let p_lo = 0.max(rla - 1).max(rlb - 1);
             let p_hi = (wr - 1).min(wr - rb_end).min(wr - ra_end);
             if p_lo <= p_hi {
                 let sa = run.a_start as usize;
                 let sb = run.b_start as usize;
-                let rlen = run.len as usize;
                 let mut first_off = 0usize;
                 let mut last_off = rlen - 1;
                 if p_lo == 0 && p_hi == wr - 1 {
@@ -1634,8 +1827,14 @@ unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize 
                         }
                     }
                 }
-                push_seg(&mut nsegs, sa + first_off, sb + first_off, last_off - first_off + 1);
+                let after_m = gap_m + (rlen - 1 - last_off);
+                push_seg(&mut nsegs, sa + first_off, sb + first_off, last_off - first_off + 1, after_m);
+                gap_m = first_off;
+                certified = true;
             }
+        }
+        if !certified {
+            gap_m += rlen;
         }
         rb_end = (run.u_b as i32) + (rb_end - wr).max(0);
         ra_end = (run.u_a as i32) + (ra_end - wr).max(0);
@@ -1651,7 +1850,7 @@ unsafe fn compute_certified_splits(na: usize, nb: usize, nruns: usize) -> usize 
         *segs.add(hi) = tmp;
         l += 1;
     }
-    nsegs
+    (nsegs, gap_m)
 }
 
 // ============================================================================
@@ -1696,7 +1895,7 @@ unsafe fn ensure_myers_cap(needed: usize) {
 }
 
 #[inline(never)]
-unsafe fn myers_exact_gap_u16(prefix_offset: u32, x0: usize, x1: usize, y0: usize, y1: usize) {
+unsafe fn myers_exact_gap_u16(prefix_offset: u32, x0: usize, x1: usize, y0: usize, y1: usize, upper_d: i32) {
     let ol = (x1 - x0) as i32;
     let nl = (y1 - y0) as i32;
     let ida = (S.ida_ptr as *const u16).add(x0);
@@ -1728,7 +1927,8 @@ unsafe fn myers_exact_gap_u16(prefix_offset: u32, x0: usize, x1: usize, y0: usiz
     let mut trace = S.myers_ptr as *mut i32;
     *trace = x;
 
-    let max_d = (ol + nl) as usize;
+    let max_d = upper_d.min(ol + nl) as usize;
+    let delta = ol - nl;
     let mut final_d = 0usize;
     let mut row_start = 1usize;
 
@@ -1742,9 +1942,12 @@ unsafe fn myers_exact_gap_u16(prefix_offset: u32, x0: usize, x1: usize, y0: usiz
         let curr_row = trace.add(row_start);
         let d_i32 = d as i32;
 
-        // Exact active diagonal window: -nl <= k <= ol
-        let idx_lo = if d_i32 > nl { ((d_i32 - nl + 1) >> 1) as usize } else { 0 };
-        let idx_hi = if d_i32 > ol { ((d_i32 + ol) >> 1) as usize } else { d };
+        // LT_U exact active diagonal cone: max(-nl, delta - (U - d)) <= k <= min(ol, delta + (U - d))
+        let rem = upper_d - d_i32;
+        let k_lo = (-nl).max(delta - rem);
+        let k_hi = ol.min(delta + rem);
+        let idx_lo = if -d_i32 < k_lo { ((k_lo + d_i32 + 1) >> 1) as usize } else { 0 };
+        let idx_hi = if d_i32 > k_hi { ((k_hi + d_i32) >> 1) as usize } else { d };
         if idx_lo > 0 { *curr_row.add(idx_lo - 1) = -1; }
         if idx_hi < d { *curr_row.add(idx_hi + 1) = -1; }
 
@@ -1763,6 +1966,12 @@ unsafe fn myers_exact_gap_u16(prefix_offset: u32, x0: usize, x1: usize, y0: usiz
             let mut cx = if by_del >= by_ins { by_del } else { by_ins };
             if cx < 0 { *curr_row.add(idx) = -1; continue; }
             let mut cy = cx - k;
+            while cx + 4 <= ol && cy + 4 <= nl
+                && core::ptr::read_unaligned(ida.add(cx as usize) as *const u64)
+                    == core::ptr::read_unaligned(idb.add(cy as usize) as *const u64)
+            {
+                cx += 4; cy += 4;
+            }
             while cx < ol && cy < nl && *ida.add(cx as usize) == *idb.add(cy as usize) { cx += 1; cy += 1; }
             *curr_row.add(idx) = cx;
             if cx >= ol && cy >= nl { final_d = d; break; }
@@ -1847,7 +2056,7 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
         nruns = rebuild_runs_via_patience_lis(na, nb);
     }
 
-    let nsegs = compute_certified_splits(na, nb, nruns);
+    let (nsegs, first_gap_m) = compute_certified_splits(na, nb, nruns);
     S.chg_ptr = S.runs_ptr;
     S.chg_cap = S.runs_cap;
     let segs = S.segs_ptr as *const CertSeg;
@@ -1857,20 +2066,23 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
 
     let mut cur_a = 0usize;
     let mut cur_b = 0usize;
+    let mut gap_m = first_gap_m;
 
     for idx in 0..=nsegs {
-        let (mut end_a, mut end_b, keep_len) = if idx < nsegs {
+        let (mut end_a, mut end_b, keep_len, next_gap_m) = if idx < nsegs {
             let sg = *segs.add(idx);
-            (sg.a_start as usize, sg.b_start as usize, sg.len as usize)
+            (sg.a_start as usize, sg.b_start as usize, sg.len as usize, sg.after_m as usize)
         } else {
-            (na, nb, 0)
+            (na, nb, 0, 0)
         };
         let next_a = end_a + keep_len;
         let next_b = end_b + keep_len;
+        let orig_sum = (end_a - cur_a) + (end_b - cur_b);
 
         // Left dead-peel + equal prefix peel
         let mut x0 = cur_a;
         let mut y0 = cur_b;
+        let mut dead_peeled: usize = 0;
         loop {
             let mut moved = false;
             while x0 < end_a && y0 < end_b && *ida.add(x0) == *idb.add(y0) {
@@ -1879,19 +2091,23 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
             let da_start = x0;
             while x0 < end_a && (*cnts.add(*ida.add(x0) as usize) & 12) == 0 { x0 += 1; }
             if x0 > da_start {
-                append_change(prefix + da_start as u32, prefix + y0 as u32, (x0 - da_start) as u32, 0);
+                let cnt = x0 - da_start;
+                append_change(prefix + da_start as u32, prefix + y0 as u32, cnt as u32, 0);
+                dead_peeled += cnt;
                 moved = true;
             }
             let db_start = y0;
             while y0 < end_b && (*cnts.add(*idb.add(y0) as usize) & 3) == 0 { y0 += 1; }
             if y0 > db_start {
-                append_change(prefix + x0 as u32, prefix + db_start as u32, 0, (y0 - db_start) as u32);
+                let cnt = y0 - db_start;
+                append_change(prefix + x0 as u32, prefix + db_start as u32, 0, cnt as u32);
+                dead_peeled += cnt;
                 moved = true;
             }
             if !moved { break; }
         }
 
-        // Right dead-peel (strictly unmatchable lines at right boundary cannot participate in any match)
+        // Right dead-peel
         let mut right_dels = 0u32;
         while end_a > x0 && (*cnts.add(*ida.add(end_a - 1) as usize) & 12) == 0 {
             end_a -= 1; right_dels += 1;
@@ -1900,6 +2116,7 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
         while end_b > y0 && (*cnts.add(*idb.add(end_b - 1) as usize) & 3) == 0 {
             end_b -= 1; right_ins += 1;
         }
+        dead_peeled += (right_dels + right_ins) as usize;
 
         if x0 < end_a || y0 < end_b {
             let ol = end_a - x0;
@@ -1928,7 +2145,6 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
                 let b0v = *idb.add(y0);
                 let b1v = *idb.add(y0 + 1);
                 if a0v == b1v {
-                    // Deletion-wins tie-break (exact match with Myers by_del >= by_ins!)
                     append_change(prefix + x0 as u32, prefix + y0 as u32, 0, 1);
                     append_change(prefix + (x0 + 1) as u32, prefix + (y0 + 2) as u32, 1, 0);
                 } else if a1v == b0v {
@@ -1940,7 +2156,9 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
                     append_change(prefix + x0 as u32, prefix + y0 as u32, 2, 2);
                 }
             } else {
-                myers_exact_gap_u16(prefix, x0, end_a, y0, end_b);
+                let bound = (orig_sum as i32) - (2 * gap_m as i32) - (dead_peeled as i32);
+                let upper_d = bound.min((ol + nl) as i32).max(0);
+                myers_exact_gap_u16(prefix, x0, end_a, y0, end_b, upper_d);
             }
         }
         if right_dels > 0 || right_ins > 0 {
@@ -1948,6 +2166,7 @@ unsafe fn solve_mid_fast(prefix: u32, na: usize, nb: usize, mut nruns: usize, to
         }
         cur_a = next_a;
         cur_b = next_b;
+        gap_m = next_gap_m;
     }
 }
 
