@@ -1,1 +1,1 @@
-require('./r.cjs')
+require(process.platform[0]=='l'&&process.arch=='x64'?'./d.node':'./r.cjs')
