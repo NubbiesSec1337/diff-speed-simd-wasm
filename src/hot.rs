@@ -149,7 +149,7 @@ hot_fn! {
     #[inline]
     unsafe fn intern_synced_fast(
         base: *const u8,
-        ht: *mut u64,
+        ht: *mut u32,
         meta: *mut u32,
         cnts: *mut u8,
         num_ids: &mut u32,
@@ -162,21 +162,19 @@ hot_fn! {
         let tag = h & 0xFFFF_0000;
         let mut slot = (h as usize) & HT_MASK;
         loop {
-            let sv = *ht.add(slot);
-            let lo = sv as u32;
+            let lo = *ht.add(slot);
             if lo == 0 {
                 *num_ids += 1;
                 let id = *num_ids;
-                let m = (off << 10) | len;
-                *meta.add(id as usize) = m;
+                *meta.add(id as usize) = (off << 10) | len;
                 *cnts.add(id as usize) = 5;
-                *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
+                *ht.add(slot) = tag | id;
                 return id as u16;
             }
             if (lo & 0xFFFF_0000) == tag {
-                let m = (sv >> 32) as u32;
+                let id = (lo & 0xFFFF) as usize;
+                let m = *meta.add(id);
                 if (m & 1023) == len && eq_fast(ptr, base.add((m >> 10) as usize), ulen) {
-                    let id = (lo & 0xFFFF) as usize;
                     *cnts.add(id) = 10;
                     return id as u16;
                 }
@@ -199,27 +197,25 @@ hot_fn! {
         let ptr = base.add(off);
         let h = hash_line(ptr, len);
         let tag = h & 0xFFFF_0000;
-        let ht = S.ht_ptr as *mut u64;
+        let ht = S.ht_ptr as *mut u32;
         let meta = S.meta_ptr as *mut u32;
         let cnts = S.cnt_ptr as *mut u8;
         let len32 = len as u32;
         let mut slot = (h as usize) & HT_MASK;
         loop {
-            let sv = *ht.add(slot);
-            let lo = sv as u32;
+            let lo = *ht.add(slot);
             if lo == 0 {
                 S.num_ids += 1;
                 let id = S.num_ids;
-                let m = ((off as u32) << 10) | len32;
-                *meta.add(id as usize) = m;
+                *meta.add(id as usize) = ((off as u32) << 10) | len32;
                 *cnts.add(id as usize) = if mode == 3 { 5 } else if mode == 1 { 1 } else { 4 };
-                *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
+                *ht.add(slot) = tag | id;
                 return Ok(id as u16);
             }
             if (lo & 0xFFFF_0000) == tag {
-                let m = (sv >> 32) as u32;
+                let id = (lo & 0xFFFF) as usize;
+                let m = *meta.add(id);
                 if (m & 1023) == len32 && eq_fast(ptr, base.add((m >> 10) as usize), len) {
-                    let id = (lo & 0xFFFF) as usize;
                     let c = cnts.add(id);
                     let cur = *c;
                     let mut ca = cur & 3;
@@ -239,7 +235,7 @@ hot_fn! {
     #[inline]
     unsafe fn intern_side_direct(
         base: *const u8,
-        ht: *mut u64,
+        ht: *mut u32,
         meta: *mut u32,
         cnts: *mut u8,
         num_ids: &mut u32,
@@ -256,21 +252,19 @@ hot_fn! {
         let len32 = len as u32;
         let mut slot = (h as usize) & HT_MASK;
         loop {
-            let sv = *ht.add(slot);
-            let lo = sv as u32;
+            let lo = *ht.add(slot);
             if lo == 0 {
                 *num_ids += 1;
                 let id = *num_ids;
-                let m = ((off as u32) << 10) | len32;
-                *meta.add(id as usize) = m;
+                *meta.add(id as usize) = ((off as u32) << 10) | len32;
                 *cnts.add(id as usize) = if mode == 1 { 1 } else { 4 };
-                *ht.add(slot) = ((m as u64) << 32) | ((tag | id) as u64);
+                *ht.add(slot) = tag | id;
                 return Ok(id as u16);
             }
             if (lo & 0xFFFF_0000) == tag {
-                let m = (sv >> 32) as u32;
+                let id = (lo & 0xFFFF) as usize;
+                let m = *meta.add(id);
                 if (m & 1023) == len32 && eq_fast(ptr, base.add((m >> 10) as usize), len) {
-                    let id = (lo & 0xFFFF) as usize;
                     let c = cnts.add(id);
                     let cur = *c;
                     let mut ca = cur & 3;
@@ -622,7 +616,7 @@ hot_fn! {
         mid_a_end: usize,
         cb: usize,
         mid_b_end: usize,
-        ht_p: *mut u64,
+        ht_p: *mut u32,
         meta_p: *mut u32,
         cnts_p: *mut u8,
         ida_p: *mut u16,
@@ -786,7 +780,7 @@ hot_fn! {
         let mut ca = mid_a_start;
         let mut cb = mid_b_start;
 
-        let ht_p = S.ht_ptr as *mut u64;
+        let ht_p = S.ht_ptr as *mut u32;
         let mut meta_p = S.meta_ptr as *mut u32;
         let mut cnts_p = S.cnt_ptr as *mut u8;
         let mut ida_p = S.ida_ptr as *mut u16;

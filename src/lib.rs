@@ -115,14 +115,14 @@ unsafe fn io_write_impl(ptr: usize, len: usize) {
 // ============================================================================
 const HT_SLOTS: usize = 65536;
 const HT_MASK: usize = HT_SLOTS - 1;
-const HT_BYTES: usize = HT_SLOTS * 8; // 512 KiB (8B interleaved!)
+const HT_BYTES: usize = HT_SLOTS * 4; // 256 KiB (64K x u32 = L2-resident!)
 const HT_MAX_IDS: u32 = 48000;
 
-const OVERLAY_MYERS_CAP: usize = (480 * 1024) / 4; // 122880 i32s
-const OVERLAY_SEGS_OFF: usize = 480 * 1024;
+const OVERLAY_MYERS_CAP: usize = (224 * 1024) / 4; // 57344 i32s (covers d <= 338 zero-spill)
+const OVERLAY_SEGS_OFF: usize = 224 * 1024;
 const OVERLAY_SEGS_CAP: usize = (32 * 1024) / 8; // 4096 CertSegs
-const OUT_CAP: usize = 512 * 1024;
-const OUT_FLUSH_AT: usize = 504 * 1024;
+const OUT_CAP: usize = 256 * 1024;
+const OUT_FLUSH_AT: usize = 248 * 1024;
 
 const INIT_IN_CAP: usize = 2624 * 1024; // 2.56 MiB (fits all 4 practice cases with 0 grows)
 const FILL_TARGET: usize = 2592 * 1024;
@@ -287,6 +287,7 @@ unsafe fn bump_alloc(bytes: usize, align: usize) -> usize {
 const STATIC_ARENA_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
 #[repr(align(64))]
 struct StaticArena([u8; STATIC_ARENA_BYTES]);
 
@@ -1829,11 +1830,11 @@ unsafe fn cstr_len(p: *const u8) -> usize {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-unsafe fn join_path(buf: &mut [u8; 4096], dir_ptr: *const u8, dir_len: usize, suffix: &[u8]) {
-    let n = dir_len.min(buf.len() - suffix.len() - 1);
-    core::ptr::copy_nonoverlapping(dir_ptr, buf.as_mut_ptr(), n);
-    core::ptr::copy_nonoverlapping(suffix.as_ptr(), buf.as_mut_ptr().add(n), suffix.len());
-    buf[n + suffix.len()] = 0;
+unsafe fn join_path(buf: *mut u8, cap: usize, dir_ptr: *const u8, dir_len: usize, suffix: &[u8]) {
+    let n = dir_len.min(cap - suffix.len() - 1);
+    core::ptr::copy_nonoverlapping(dir_ptr, buf, n);
+    core::ptr::copy_nonoverlapping(suffix.as_ptr(), buf.add(n), suffix.len());
+    *buf.add(n + suffix.len()) = 0;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1852,17 +1853,19 @@ unsafe fn native_main() {
         (b"/output".as_ptr(), 7)
     };
 
-    let mut in_path = [0u8; 4096];
-    let mut out_path = [0u8; 4096];
-    join_path(&mut in_path, in_ptr, in_len, b"/cases.json");
-    join_path(&mut out_path, out_ptr, out_len, b"/answers.json");
+    let mut in_path = MaybeUninit::<[u8; 512]>::uninit();
+    let mut out_path = MaybeUninit::<[u8; 512]>::uninit();
+    let in_p = in_path.as_mut_ptr() as *mut u8;
+    let out_p = out_path.as_mut_ptr() as *mut u8;
+    join_path(in_p, 512, in_ptr, in_len, b"/cases.json");
+    join_path(out_p, 512, out_ptr, out_len, b"/answers.json");
 
-    posix::IN_FD = posix::open(in_path.as_ptr(), posix::O_RDONLY);
+    posix::IN_FD = posix::open(in_p as *const u8, posix::O_RDONLY);
     if posix::IN_FD < 0 {
         return;
     }
     posix::OUT_FD = posix::open(
-        out_path.as_ptr(),
+        out_p as *const u8,
         posix::O_WRONLY | posix::O_CREAT | posix::O_TRUNC,
         0o644u32,
     );
