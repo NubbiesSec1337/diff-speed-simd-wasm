@@ -1,5 +1,5 @@
 'use strict';
-require('node:v8').setFlagsFromString('--liftoff-only --wasm-tiering-budget=1000000000 --no-incremental-marking');
+require('node:v8').setFlagsFromString('--liftoff-only --wasm-tiering-budget=1000000000 --no-incremental-marking --single-threaded-gc --no-concurrent-recompilation --no-concurrent-sparkplug --no-wasm-tier-up');
 const fs = require('node:fs');
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
